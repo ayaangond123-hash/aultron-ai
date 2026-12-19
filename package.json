@@ -1,7 +1,7 @@
 {
   "name": "aultron-backend",
-  "version": "1.0.0",
-  "description": "Aultron AI Backend — Claude + GPT-4o proxy server",
+  "version": "2.0.0",
+  "description": "Aultron AI Backend — Hardened A9 proxy server",
   "main": "server.js",
   "scripts": {
     "start": "node server.js",
@@ -13,7 +13,9 @@
   "dependencies": {
     "cors": "^2.8.5",
     "express": "^4.18.2",
+    "express-rate-limit": "^7.4.0",
     "firebase-admin": "^12.0.0",
+    "helmet": "^8.0.0",
     "node-fetch": "^2.7.0"
   }
 }
