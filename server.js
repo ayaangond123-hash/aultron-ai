@@ -18,14 +18,19 @@ admin.initializeApp({
 const db = admin.firestore();
 const app = express();
 
-// Required on Railway so rate-limiter sees real client IPs
+// Required on Render so rate-limiter sees real client IPs
 app.set('trust proxy', 1);
 
 // --- 2. Security Headers & Strict Body Limit ---
 app.use(helmet());
 app.use(express.json({ limit: '32kb' }));
 
-// --- 3. Strict CORS ---
+// --- Public Health / Status Check (before CORS so browser & Render health checks work) ---
+app.get('/', (req, res) => {
+  res.json({ status: 'Aultron AI Backend running', version: '4.1-secure' });
+});
+
+// --- 3. Strict CORS (for all API routes) ---
 const ALLOWED_ORIGINS = [
   'https://ayaangond123-hash.github.io',
   ...(process.env.NODE_ENV !== 'production' ? ['http://localhost:5500', 'http://127.0.0.1:5500'] : [])
@@ -119,11 +124,7 @@ function sanitizeMessages(messages) {
   return cleaned.length > 0 ? cleaned : null;
 }
 
-// --- Routes ---
-app.get('/', (req, res) => {
-  res.json({ status: 'Aultron AI Backend running', version: '4.1-secure' });
-});
-
+// --- API Routes ---
 app.post('/api/a9', apiLimiter, verifyToken, async (req, res) => {
   const cleanMessages = sanitizeMessages(req.body.messages);
   if (!cleanMessages) {
