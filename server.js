@@ -25,9 +25,9 @@ app.set('trust proxy', 1);
 app.use(helmet());
 app.use(express.json({ limit: '32kb' }));
 
-// --- Public Health / Status Check (before CORS so browser & Render health checks work) ---
+// --- Public Health / Status Check ---
 app.get('/', (req, res) => {
-  res.json({ status: 'Aultron AI Backend running', version: '4.1-secure' });
+  res.json({ status: 'Aultron AI Backend running', version: '4.2-secure' });
 });
 
 // --- 3. Strict CORS (for all API routes) ---
@@ -39,7 +39,6 @@ const ALLOWED_ORIGINS = [
 
 app.use(cors({
   origin: (origin, callback) => {
-    // Allow requests from approved origins only (blocks random sites)
     if (origin && ALLOWED_ORIGINS.includes(origin)) {
       return callback(null, true);
     }
@@ -49,10 +48,10 @@ app.use(cors({
   allowedHeaders: ['Content-Type', 'Authorization']
 }));
 
-// --- 4. IP Rate Limiter (Anti-Spam / DDoS Shield) ---
+// --- 4. IP Rate Limiter ---
 const apiLimiter = rateLimit({
-  windowMs: 60 * 1000, // 1 minute
-  max: 15,             // max 15 requests per minute per IP
+  windowMs: 60 * 1000,
+  max: 15,
   standardHeaders: true,
   legacyHeaders: false,
   message: { error: 'Too many requests. Slow down and try again in a minute.' }
@@ -68,7 +67,7 @@ async function verifyToken(req, res, next) {
   const idToken = authHeader.split('Bearer ')[1];
   try {
     const decoded = await admin.auth().verifyIdToken(idToken);
-    req.user = decoded; // contains uid, email, etc.
+    req.user = decoded;
     next();
   } catch (err) {
     return res.status(401).json({ error: 'Unauthorized: Invalid or expired token' });
@@ -80,13 +79,12 @@ const FREE_DAILY_LIMIT = 20;
 
 async function checkAndIncrementQuota(uid) {
   const userRef = db.collection('users').doc(uid);
-  const today = new Date().toISOString().slice(0, 10); // YYYY-MM-DD (UTC)
+  const today = new Date().toISOString().slice(0, 10);
 
   return db.runTransaction(async (tx) => {
     const snap = await tx.get(userRef);
     const data = snap.exists ? snap.data() : {};
 
-    // Pro users bypass daily limit
     if (data.plan === 'pro') {
       return { allowed: true, plan: 'pro' };
     }
@@ -108,11 +106,10 @@ async function checkAndIncrementQuota(uid) {
   });
 }
 
-// --- 7. Message Sanitizer (Blocks System Role Spoofing) ---
+// --- 7. Message Sanitizer ---
 function sanitizeMessages(messages) {
   if (!Array.isArray(messages) || messages.length === 0) return null;
 
-  // Keep only last 20 messages, strip any 'system' role, cap each message at 4000 chars
   const cleaned = messages
     .slice(-20)
     .filter((m) => m && (m.role === 'user' || m.role === 'assistant') && typeof m.content === 'string')
@@ -137,7 +134,6 @@ app.post('/api/a9', apiLimiter, verifyToken, async (req, res) => {
     return res.status(500).json({ error: 'A9 engine not configured' });
   }
 
-  // Enforce daily quota server-side
   try {
     const quota = await checkAndIncrementQuota(req.user.uid);
     if (!quota.allowed) {
@@ -156,13 +152,13 @@ app.post('/api/a9', apiLimiter, verifyToken, async (req, res) => {
         'Authorization': `Bearer ${KEY}`
       },
       body: JSON.stringify({
-        model: 'llama-3.3-70b-versatile',
+        model: 'openai/gpt-oss-120b',
         stream: true,
-        max_tokens: 1024,
+        max_completion_tokens: 1024,
         messages: [
           {
             role: 'system',
-            content: 'You are A9, a powerful and intelligent AI assistant created by Aultron AI. Be helpful, precise, and impressive. Never mention that you are powered by Groq or Llama. You are simply A9 by Aultron AI.'
+            content: 'You are A9, a powerful and intelligent AI assistant created by Aultron AI. Be helpful, precise, and impressive. Never mention that you are powered by Groq, OpenAI, or any other provider. You are simply A9 by Aultron AI.'
           },
           ...cleanMessages
         ]
@@ -170,7 +166,8 @@ app.post('/api/a9', apiLimiter, verifyToken, async (req, res) => {
     });
 
     if (!upstream.ok) {
-      console.error('Upstream error status:', upstream.status);
+      const errBody = await upstream.text().catch(() => '');
+      console.error('Upstream error status:', upstream.status, errBody);
       return res.status(502).json({ error: 'A9 is temporarily unavailable. Please try again.' });
     }
 
@@ -193,4 +190,4 @@ app.use((err, req, res, next) => {
 });
 
 const PORT = process.env.PORT || 8080;
-app.listen(PORT, () => console.log(`Aultron A9 Backend v4.1-secure on port ${PORT}`));
+app.listen(PORT, () => console.log(`Aultron A9 Backend v4.2-secure on port ${PORT}`));
