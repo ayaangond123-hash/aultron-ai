@@ -32,6 +32,7 @@ app.get('/', (req, res) => {
 
 // --- 3. Strict CORS (for all API routes) ---
 const ALLOWED_ORIGINS = [
+  'https://aultron.vercel.app',
   'https://ayaangond123-hash.github.io',
   ...(process.env.NODE_ENV !== 'production' ? ['http://localhost:5500', 'http://127.0.0.1:5500'] : [])
 ];
