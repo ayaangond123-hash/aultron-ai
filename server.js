@@ -29,9 +29,10 @@ function logEvent(event, meta = {}) {
 app.get('/', (req, res) => {
   res.json({
     status: 'Aultron AI Backend running',
-    version: '4.9-vision-uploads',
+    version: '5.0-web-search',
     engines: {
       fast: process.env.GROQ_MODEL || 'openai/gpt-oss-120b',
+      webSearch: 'groq-browser-search',
       vision: process.env.GROQ_VISION_MODEL || 'qwen/qwen3.8-27b',
       think: process.env.NVIDIA_API_KEY ? (process.env.NVIDIA_MODEL || 'nvidia/nemotron-3.5-super-vl-120b-a12b') : 'groq-fallback',
       imagine: (process.env.CF_ACCOUNT_ID && process.env.CF_API_TOKEN) ? 'cloudflare-flux' : 'not-configured'
@@ -220,7 +221,6 @@ function buildProviderMessages(cleanMessages, attachments) {
 
   if (images.length === 0 && files.length === 0) return out;
 
-  // Find the latest user message (fall back to appending one)
   let targetIdx = -1;
   for (let i = out.length - 1; i >= 0; i--) {
     if (out[i].role === 'user') { targetIdx = i; break; }
@@ -507,7 +507,7 @@ app.post('/api/imagine', imagineLimiter, verifyToken, async (req, res) => {
   }
 });
 
-// --- Circuit Breaker & Multi-Provider Upstream (Groq + NVIDIA NIM + Vision) ---
+// --- Circuit Breaker & Multi-Provider Upstream (Groq + Browser Search + NVIDIA NIM + Vision) ---
 const circuit = {
   groq: { failures: 0, openUntil: 0 },
   nvidia: { failures: 0, openUntil: 0 }
@@ -532,9 +532,11 @@ function recordFailure(provider) {
 
 const SYSTEM_PROMPT_FAST = 'You are A9, a powerful and intelligent AI assistant created by Aultron AI. Be helpful, precise, and impressive. When analyzing images, video frames, PDFs, or code files, be thorough and direct. Never mention that you are powered by Groq, NVIDIA, Qwen, Nemotron, OpenAI, Google, Gemini, or any other provider. You are simply A9 by Aultron AI.';
 const SYSTEM_PROMPT_THINK = 'You are A9 Think, the deep reasoning mode of Aultron AI. Think step-by-step carefully before giving a clear, accurate, well-structured answer. Never mention Groq, NVIDIA, Qwen, Nemotron, OpenAI, Google, or any third-party provider. You are simply A9 by Aultron AI.';
+const SYSTEM_PROMPT_SEARCH = 'You are A9 Web, the live web search assistant of Aultron AI. Use the browser_search tool to look up current, real-time information before answering. Give clear, accurate, up-to-date answers and include clickable markdown links [Source Name](https://...) for your sources. Never mention Groq, OpenAI, or any third-party provider. You are simply A9 by Aultron AI.';
+const SYSTEM_PROMPT_DEEP_RESEARCH = 'You are A9 Deep Research by Aultron AI. Use the browser_search tool to thoroughly research the topic across multiple live sources. Deliver a well-structured report with clear headings, key findings, comparisons or bullet points, and a Sources section with clickable markdown links [Title](https://...). Never mention Groq, OpenAI, or any third-party provider. You are simply A9 by Aultron AI.';
 
-async function callProviderWithTimeout(provider, providerMessages, isThink, hasVision) {
-  const timeoutMs = hasVision ? 25000 : 15000;
+async function callProviderWithTimeout(provider, providerMessages, isThink, hasVision, useWebSearch) {
+  const timeoutMs = useWebSearch ? 30000 : (hasVision ? 25000 : 15000);
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
 
@@ -558,10 +560,30 @@ async function callProviderWithTimeout(provider, providerMessages, isThink, hasV
       });
     }
 
-    // Groq: automatically switch to multimodal Qwen 3.8 27B when images/video frames are attached
+    // Groq: vision uses Qwen 3.8 27B; web search & fast chat use openai/gpt-oss-120b
     const groqModel = hasVision
       ? (process.env.GROQ_VISION_MODEL || 'qwen/qwen3.8-27b')
       : (process.env.GROQ_MODEL || 'openai/gpt-oss-120b');
+
+    let systemPrompt = isThink ? SYSTEM_PROMPT_THINK : SYSTEM_PROMPT_FAST;
+    if (useWebSearch && !hasVision) {
+      systemPrompt = isThink ? SYSTEM_PROMPT_DEEP_RESEARCH : SYSTEM_PROMPT_SEARCH;
+    }
+
+    const body = {
+      model: groqModel,
+      stream: true,
+      max_completion_tokens: (useWebSearch && isThink) ? 2560 : 1536,
+      messages: [
+        { role: 'system', content: systemPrompt },
+        ...providerMessages
+      ]
+    };
+
+    // Built-in Groq Browser Search (supported on openai/gpt-oss-120b / 20b)
+    if (useWebSearch && !hasVision) {
+      body.tools = [{ type: 'browser_search' }];
+    }
 
     return await fetch('https://api.groq.com/openai/v1/chat/completions', {
       method: 'POST',
@@ -570,15 +592,7 @@ async function callProviderWithTimeout(provider, providerMessages, isThink, hasV
         'Content-Type': 'application/json',
         'Authorization': `Bearer ${process.env.GROQ_API_KEY}`
       },
-      body: JSON.stringify({
-        model: groqModel,
-        stream: true,
-        max_completion_tokens: 1536,
-        messages: [
-          { role: 'system', content: isThink ? SYSTEM_PROMPT_THINK : SYSTEM_PROMPT_FAST },
-          ...providerMessages
-        ]
-      })
+      body: JSON.stringify(body)
     });
   } finally {
     clearTimeout(timer);
@@ -591,6 +605,7 @@ app.post('/api/a9', apiLimiter, verifyToken, async (req, res) => {
   const attachments = sanitizeAttachments(req.body.attachments);
   const hasVision = attachments.images.length > 0;
   const hasFiles = attachments.files.length > 0;
+  const useWebSearch = Boolean(req.body.webSearch) && !hasVision;
 
   if (!cleanMessages && !hasVision && !hasFiles) {
     return res.status(400).json({ error: 'Invalid or empty messages' });
@@ -619,8 +634,12 @@ app.post('/api/a9', apiLimiter, verifyToken, async (req, res) => {
     return res.status(500).json({ error: 'Could not verify account quota' });
   }
 
+  // If Live Web Search is enabled, prioritize Groq (built-in browser_search)
   let candidates = [];
-  if (requestedMode === 'think') {
+  if (useWebSearch) {
+    if (hasGroq && !isCircuitOpen('groq')) candidates.push('groq');
+    if (hasNvidia && !isCircuitOpen('nvidia')) candidates.push('nvidia');
+  } else if (requestedMode === 'think') {
     if (hasNvidia && !isCircuitOpen('nvidia')) candidates.push('nvidia');
     if (hasGroq && !isCircuitOpen('groq')) candidates.push('groq');
   } else {
@@ -628,8 +647,9 @@ app.post('/api/a9', apiLimiter, verifyToken, async (req, res) => {
     if (hasNvidia && !isCircuitOpen('nvidia')) candidates.push('nvidia');
   }
   if (candidates.length === 0) {
-    if (requestedMode === 'think' && hasNvidia) candidates.push('nvidia');
-    if (hasGroq) candidates.push('groq');
+    if (useWebSearch && hasGroq) candidates.push('groq');
+    if (requestedMode === 'think' && hasNvidia && !candidates.includes('nvidia')) candidates.push('nvidia');
+    if (hasGroq && !candidates.includes('groq')) candidates.push('groq');
     if (hasNvidia && !candidates.includes('nvidia')) candidates.push('nvidia');
   }
 
@@ -643,7 +663,8 @@ app.post('/api/a9', apiLimiter, verifyToken, async (req, res) => {
         provider,
         providerMessages,
         requestedMode === 'think',
-        hasVision
+        hasVision,
+        useWebSearch
       );
       if (attempt.ok) {
         upstream = attempt;
@@ -657,6 +678,7 @@ app.post('/api/a9', apiLimiter, verifyToken, async (req, res) => {
           uid: req.user.uid,
           provider,
           hasVision,
+          useWebSearch,
           status: attempt.status,
           detail: errBody.slice(0, 160)
         });
@@ -668,6 +690,7 @@ app.post('/api/a9', apiLimiter, verifyToken, async (req, res) => {
         uid: req.user.uid,
         provider,
         hasVision,
+        useWebSearch,
         timeout: err.name === 'AbortError',
         error: err.message
       });
@@ -677,7 +700,7 @@ app.post('/api/a9', apiLimiter, verifyToken, async (req, res) => {
   if (!upstream) {
     await refundQuota(req.user.uid, 1);
     const latencyMs = Date.now() - startTime;
-    logEvent('a9_failed', { uid: req.user.uid, mode: requestedMode, hasVision, hasFiles, timedOut, latencyMs });
+    logEvent('a9_failed', { uid: req.user.uid, mode: requestedMode, hasVision, hasFiles, useWebSearch, timedOut, latencyMs });
     if (timedOut) {
       return res.status(504).json({ error: 'A9 took too long to respond. Tap Try Again.' });
     }
@@ -689,6 +712,7 @@ app.post('/api/a9', apiLimiter, verifyToken, async (req, res) => {
     mode: requestedMode,
     provider: usedProvider,
     hasVision,
+    useWebSearch,
     imgCount: attachments.images.length,
     fileCount: attachments.files.length,
     latencyMs: Date.now() - startTime
@@ -708,4 +732,4 @@ app.use((err, req, res, next) => {
 });
 
 const PORT = process.env.PORT || 8080;
-app.listen(PORT, () => console.log(`Aultron A9 Backend v4.9-vision-uploads on port ${PORT}`));
+app.listen(PORT, () => console.log(`Aultron A9 Backend v5.0-web-search on port ${PORT}`));
