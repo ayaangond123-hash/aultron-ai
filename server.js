@@ -19,7 +19,8 @@ const app = express();
 app.set('trust proxy', 1);
 
 app.use(helmet());
-app.use(express.json({ limit: '32kb' }));
+// Raised to 6mb to support up to 3 compressed base64 images + extracted PDF/code text
+app.use(express.json({ limit: '6mb' }));
 
 function logEvent(event, meta = {}) {
   console.log(JSON.stringify({ ts: new Date().toISOString(), event, ...meta }));
@@ -28,10 +29,11 @@ function logEvent(event, meta = {}) {
 app.get('/', (req, res) => {
   res.json({
     status: 'Aultron AI Backend running',
-    version: '4.8-imagine-compliance',
+    version: '4.9-vision-uploads',
     engines: {
-      fast: 'groq',
-      think: process.env.NVIDIA_API_KEY ? 'nvidia-nim' : 'groq-fallback',
+      fast: process.env.GROQ_MODEL || 'openai/gpt-oss-120b',
+      vision: process.env.GROQ_VISION_MODEL || 'qwen/qwen3.8-27b',
+      think: process.env.NVIDIA_API_KEY ? (process.env.NVIDIA_MODEL || 'nvidia/nemotron-3.5-super-vl-120b-a12b') : 'groq-fallback',
       imagine: (process.env.CF_ACCOUNT_ID && process.env.CF_API_TOKEN) ? 'cloudflare-flux' : 'not-configured'
     },
     costs: { chat: 1, imagine: 5 },
@@ -175,9 +177,83 @@ function sanitizeMessages(messages) {
   const cleaned = messages
     .slice(-20)
     .filter((m) => m && (m.role === 'user' || m.role === 'assistant') && typeof m.content === 'string')
-    .map((m) => ({ role: m.role, content: m.content.trim().slice(0, 4000) }))
+    .map((m) => ({ role: m.role, content: m.content.trim().slice(0, 6000) }))
     .filter((m) => m.content.length > 0);
   return cleaned.length > 0 ? cleaned : null;
+}
+
+const DATA_IMAGE_RX = /^data:image\/(jpeg|jpg|png|webp);base64,[A-Za-z0-9+/=]+$/;
+
+function sanitizeAttachments(raw) {
+  if (!raw || typeof raw !== 'object') return { images: [], files: [] };
+
+  const images = [];
+  if (Array.isArray(raw.images)) {
+    for (const item of raw.images.slice(0, 3)) {
+      if (typeof item === 'string' && item.length <= 1_800_000 && DATA_IMAGE_RX.test(item)) {
+        images.push(item);
+      }
+    }
+  }
+
+  const files = [];
+  let totalChars = 0;
+  if (Array.isArray(raw.files)) {
+    for (const f of raw.files.slice(0, 3)) {
+      if (!f || typeof f.text !== 'string') continue;
+      const name = String(f.name || 'document.txt').replace(/[\r\n]/g, ' ').slice(0, 80);
+      const remaining = Math.max(0, 18000 - totalChars);
+      if (remaining <= 0) break;
+      const text = f.text.trim().slice(0, Math.min(12000, remaining));
+      if (!text) continue;
+      files.push({ name, text });
+      totalChars += text.length;
+    }
+  }
+
+  return { images, files };
+}
+
+function buildProviderMessages(cleanMessages, attachments) {
+  const out = cleanMessages.map((m) => ({ role: m.role, content: m.content }));
+  const { images, files } = attachments;
+
+  if (images.length === 0 && files.length === 0) return out;
+
+  // Find the latest user message (fall back to appending one)
+  let targetIdx = -1;
+  for (let i = out.length - 1; i >= 0; i--) {
+    if (out[i].role === 'user') { targetIdx = i; break; }
+  }
+  if (targetIdx === -1) {
+    out.push({ role: 'user', content: 'Analyze the attached content.' });
+    targetIdx = out.length - 1;
+  }
+
+  let combinedText = out[targetIdx].content;
+  if (files.length > 0) {
+    const fileBlock = files
+      .map((f) => `--- Attached File: ${f.name} ---\n${f.text}\n--- End of ${f.name} ---`)
+      .join('\n\n');
+    combinedText = `${fileBlock}\n\nUser request:\n${combinedText}`;
+  }
+
+  if (images.length > 0) {
+    out[targetIdx] = {
+      role: 'user',
+      content: [
+        { type: 'text', text: combinedText },
+        ...images.map((url) => ({
+          type: 'image_url',
+          image_url: { url }
+        }))
+      ]
+    };
+  } else {
+    out[targetIdx] = { role: 'user', content: combinedText };
+  }
+
+  return out;
 }
 
 // --- India IT Rules 2026 Prompt Safety Filter (Rule 3(3)(a)(i)) ---
@@ -290,7 +366,6 @@ app.post('/api/upgrade-request', upgradeLimiter, verifyToken, async (req, res) =
 app.post('/api/delete-account', upgradeLimiter, verifyToken, async (req, res) => {
   const uid = req.user.uid;
   try {
-    // Delete all chats in batches
     const chatsRef = db.collection('users').doc(uid).collection('chats');
     while (true) {
       const snap = await chatsRef.limit(100).get();
@@ -300,10 +375,8 @@ app.post('/api/delete-account', upgradeLimiter, verifyToken, async (req, res) =>
       await batch.commit();
     }
 
-    // Delete user profile doc
     await db.collection('users').doc(uid).delete().catch(() => {});
 
-    // Delete pending/old upgrade requests tied to uid
     const reqSnap = await db.collection('upgradeRequests').where('uid', '==', uid).limit(50).get();
     if (!reqSnap.empty) {
       const batch = db.batch();
@@ -311,7 +384,6 @@ app.post('/api/delete-account', upgradeLimiter, verifyToken, async (req, res) =>
       await batch.commit();
     }
 
-    // Delete Firebase Auth account
     await admin.auth().deleteUser(uid);
 
     logEvent('account_deleted', { uid });
@@ -358,7 +430,6 @@ app.post('/api/imagine', imagineLimiter, verifyToken, async (req, res) => {
   try {
     let cfRes;
     if (cfModel.includes('flux-2-')) {
-      // FLUX.2 models (e.g. flux-2-klein-4b) require multipart/form-data via Node 18+ global fetch/FormData
       const form = new FormData();
       form.append('prompt', safety.prompt);
       form.append('width', '1024');
@@ -370,7 +441,6 @@ app.post('/api/imagine', imagineLimiter, verifyToken, async (req, res) => {
         body: form
       });
     } else {
-      // FLUX.1 Schnell uses standard JSON
       cfRes = await fetch(endpoint, {
         method: 'POST',
         signal: controller.signal,
@@ -437,7 +507,7 @@ app.post('/api/imagine', imagineLimiter, verifyToken, async (req, res) => {
   }
 });
 
-// --- Circuit Breaker & Multi-Provider Upstream (Groq + NVIDIA NIM) ---
+// --- Circuit Breaker & Multi-Provider Upstream (Groq + NVIDIA NIM + Vision) ---
 const circuit = {
   groq: { failures: 0, openUntil: 0 },
   nvidia: { failures: 0, openUntil: 0 }
@@ -460,14 +530,13 @@ function recordFailure(provider) {
   }
 }
 
-const SYSTEM_PROMPT_FAST = 'You are A9, a powerful and intelligent AI assistant created by Aultron AI. Be helpful, precise, and impressive. Never mention that you are powered by Groq, NVIDIA, OpenAI, Google, Gemini, or any other provider. You are simply A9 by Aultron AI.';
-const SYSTEM_PROMPT_THINK = 'You are A9 Think, the deep reasoning mode of Aultron AI. Think step-by-step carefully before giving a clear, accurate, well-structured answer. Never mention Groq, NVIDIA, Nemotron, OpenAI, Google, or any third-party provider. You are simply A9 by Aultron AI.';
+const SYSTEM_PROMPT_FAST = 'You are A9, a powerful and intelligent AI assistant created by Aultron AI. Be helpful, precise, and impressive. When analyzing images, video frames, PDFs, or code files, be thorough and direct. Never mention that you are powered by Groq, NVIDIA, Qwen, Nemotron, OpenAI, Google, Gemini, or any other provider. You are simply A9 by Aultron AI.';
+const SYSTEM_PROMPT_THINK = 'You are A9 Think, the deep reasoning mode of Aultron AI. Think step-by-step carefully before giving a clear, accurate, well-structured answer. Never mention Groq, NVIDIA, Qwen, Nemotron, OpenAI, Google, or any third-party provider. You are simply A9 by Aultron AI.';
 
-const UPSTREAM_TIMEOUT_MS = 15000;
-
-async function callProviderWithTimeout(provider, cleanMessages, isThink) {
+async function callProviderWithTimeout(provider, providerMessages, isThink, hasVision) {
+  const timeoutMs = hasVision ? 25000 : 15000;
   const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), UPSTREAM_TIMEOUT_MS);
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
 
   try {
     if (provider === 'nvidia') {
@@ -483,11 +552,16 @@ async function callProviderWithTimeout(provider, cleanMessages, isThink) {
           model: nvidiaModel,
           stream: true,
           max_tokens: 2048,
-          reasoning_effort: 'high',
-          messages: [{ role: 'system', content: SYSTEM_PROMPT_THINK }, ...cleanMessages]
+          ...(isThink ? { reasoning_effort: 'high' } : {}),
+          messages: [{ role: 'system', content: isThink ? SYSTEM_PROMPT_THINK : SYSTEM_PROMPT_FAST }, ...providerMessages]
         })
       });
     }
+
+    // Groq: automatically switch to multimodal Qwen 3.8 27B when images/video frames are attached
+    const groqModel = hasVision
+      ? (process.env.GROQ_VISION_MODEL || 'qwen/qwen3.8-27b')
+      : (process.env.GROQ_MODEL || 'openai/gpt-oss-120b');
 
     return await fetch('https://api.groq.com/openai/v1/chat/completions', {
       method: 'POST',
@@ -497,12 +571,12 @@ async function callProviderWithTimeout(provider, cleanMessages, isThink) {
         'Authorization': `Bearer ${process.env.GROQ_API_KEY}`
       },
       body: JSON.stringify({
-        model: process.env.GROQ_MODEL || 'openai/gpt-oss-120b',
+        model: groqModel,
         stream: true,
         max_completion_tokens: 1536,
         messages: [
           { role: 'system', content: isThink ? SYSTEM_PROMPT_THINK : SYSTEM_PROMPT_FAST },
-          ...cleanMessages
+          ...providerMessages
         ]
       })
     });
@@ -514,7 +588,16 @@ async function callProviderWithTimeout(provider, cleanMessages, isThink) {
 app.post('/api/a9', apiLimiter, verifyToken, async (req, res) => {
   const startTime = Date.now();
   const cleanMessages = sanitizeMessages(req.body.messages);
-  if (!cleanMessages) return res.status(400).json({ error: 'Invalid or empty messages' });
+  const attachments = sanitizeAttachments(req.body.attachments);
+  const hasVision = attachments.images.length > 0;
+  const hasFiles = attachments.files.length > 0;
+
+  if (!cleanMessages && !hasVision && !hasFiles) {
+    return res.status(400).json({ error: 'Invalid or empty messages' });
+  }
+
+  const baseMessages = cleanMessages || [{ role: 'user', content: 'Analyze the attached content.' }];
+  const providerMessages = buildProviderMessages(baseMessages, attachments);
 
   const requestedMode = req.body.mode === 'think' ? 'think' : 'fast';
   const hasGroq = Boolean(process.env.GROQ_API_KEY);
@@ -556,7 +639,12 @@ app.post('/api/a9', apiLimiter, verifyToken, async (req, res) => {
 
   for (const provider of candidates) {
     try {
-      const attempt = await callProviderWithTimeout(provider, cleanMessages, requestedMode === 'think');
+      const attempt = await callProviderWithTimeout(
+        provider,
+        providerMessages,
+        requestedMode === 'think',
+        hasVision
+      );
       if (attempt.ok) {
         upstream = attempt;
         usedProvider = provider;
@@ -568,6 +656,7 @@ app.post('/api/a9', apiLimiter, verifyToken, async (req, res) => {
         logEvent('upstream_http_error', {
           uid: req.user.uid,
           provider,
+          hasVision,
           status: attempt.status,
           detail: errBody.slice(0, 160)
         });
@@ -578,6 +667,7 @@ app.post('/api/a9', apiLimiter, verifyToken, async (req, res) => {
       logEvent('upstream_fetch_error', {
         uid: req.user.uid,
         provider,
+        hasVision,
         timeout: err.name === 'AbortError',
         error: err.message
       });
@@ -587,9 +677,9 @@ app.post('/api/a9', apiLimiter, verifyToken, async (req, res) => {
   if (!upstream) {
     await refundQuota(req.user.uid, 1);
     const latencyMs = Date.now() - startTime;
-    logEvent('a9_failed', { uid: req.user.uid, mode: requestedMode, timedOut, latencyMs });
+    logEvent('a9_failed', { uid: req.user.uid, mode: requestedMode, hasVision, hasFiles, timedOut, latencyMs });
     if (timedOut) {
-      return res.status(504).json({ error: 'A9 took too long to respond (15s timeout). Tap Try Again.' });
+      return res.status(504).json({ error: 'A9 took too long to respond. Tap Try Again.' });
     }
     return res.status(502).json({ error: 'A9 is temporarily busy. Tap Try Again.' });
   }
@@ -598,6 +688,9 @@ app.post('/api/a9', apiLimiter, verifyToken, async (req, res) => {
     uid: req.user.uid,
     mode: requestedMode,
     provider: usedProvider,
+    hasVision,
+    imgCount: attachments.images.length,
+    fileCount: attachments.files.length,
     latencyMs: Date.now() - startTime
   });
 
@@ -609,9 +702,10 @@ app.post('/api/a9', apiLimiter, verifyToken, async (req, res) => {
 });
 
 app.use((err, req, res, next) => {
+  if (err.type === 'entity.too.large') return res.status(413).json({ error: 'Attached files are too large. Try fewer or smaller files.' });
   if (err.message === 'Blocked by CORS') return res.status(403).json({ error: 'Origin not allowed' });
   res.status(500).json({ error: 'Internal server error' });
 });
 
 const PORT = process.env.PORT || 8080;
-app.listen(PORT, () => console.log(`Aultron A9 Backend v4.8-imagine-compliance on port ${PORT}`));
+app.listen(PORT, () => console.log(`Aultron A9 Backend v4.9-vision-uploads on port ${PORT}`));
