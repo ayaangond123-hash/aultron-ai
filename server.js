@@ -24,7 +24,7 @@ app.use(express.json({ limit: '32kb' }));
 app.get('/', (req, res) => {
   res.json({
     status: 'Aultron AI Backend running',
-    version: '4.5-monthly-extender',
+    version: '4.6-ntfy-alerts',
     plans: { free: 20, pro: 30, max: 50, extender: '+10 (24h)' }
   });
 });
@@ -52,6 +52,14 @@ const apiLimiter = rateLimit({
   message: { error: 'Too many requests. Slow down and try again in a minute.' }
 });
 
+const upgradeLimiter = rateLimit({
+  windowMs: 15 * 60 * 1000,
+  max: 5,
+  standardHeaders: true,
+  legacyHeaders: false,
+  message: { error: 'Too many upgrade requests. Please wait a few minutes.' }
+});
+
 async function verifyToken(req, res, next) {
   const authHeader = req.headers.authorization || '';
   if (!authHeader.startsWith('Bearer ')) {
@@ -70,6 +78,12 @@ const PLAN_LIMITS = {
   free: 20,
   pro: 30,
   max: 50
+};
+
+const UPGRADE_META = {
+  pro: { price: 30, label: 'PRO (Monthly)' },
+  max: { price: 50, label: 'MAX (Monthly)' },
+  extender: { price: 10, label: 'EXTENDER (24h)' }
 };
 
 async function checkAndIncrementQuota(uid) {
@@ -130,6 +144,84 @@ function sanitizeMessages(messages) {
   return cleaned.length > 0 ? cleaned : null;
 }
 
+async function sendNtfyAlert({ name, email, planLabel, amount, utr }) {
+  const topic = (process.env.NTFY_TOPIC || '').trim();
+  if (!topic) return;
+
+  const body = [
+    `Name: ${name}`,
+    `Email: ${email}`,
+    `Plan: ${planLabel}`,
+    `Amount: ₹${amount}`,
+    `UTR: ${utr}`,
+    '',
+    'Tap to open Admin Panel & approve.'
+  ].join('\n');
+
+  try {
+    await fetch(`https://ntfy.sh/${encodeURIComponent(topic)}`, {
+      method: 'POST',
+      headers: {
+        'Title': `New Aultron UPI: Rs.${amount} ${planLabel}`,
+        'Priority': '4',
+        'Tags': 'moneybag,zap',
+        'Click': 'https://aultron.vercel.app/pages/admin.html'
+      },
+      body
+    });
+  } catch (err) {
+    console.error('ntfy alert failed:', err.message);
+  }
+}
+
+app.post('/api/upgrade-request', upgradeLimiter, verifyToken, async (req, res) => {
+  const plan = String(req.body.plan || '').trim().toLowerCase();
+  const utr = String(req.body.utr || '').trim().replace(/\s+/g, '');
+  const meta = UPGRADE_META[plan];
+
+  if (!meta) {
+    return res.status(400).json({ error: 'Invalid plan selected.' });
+  }
+  if (!/^[a-zA-Z0-9_-]{8,32}$/.test(utr)) {
+    return res.status(400).json({ error: 'Please enter a valid 12-digit UTR / Transaction ID.' });
+  }
+
+  try {
+    // Idempotency: prevent duplicate UTR submissions
+    const dupSnap = await db.collection('upgradeRequests').where('utr', '==', utr).limit(1).get();
+    if (!dupSnap.empty) {
+      return res.status(409).json({ error: 'This UTR has already been submitted.' });
+    }
+
+    const name = String(req.user.name || req.body.name || 'User').slice(0, 80);
+    const email = String(req.user.email || '').slice(0, 120);
+
+    const docRef = await db.collection('upgradeRequests').add({
+      uid: req.user.uid,
+      email,
+      name,
+      plan,
+      amount: meta.price,
+      utr,
+      status: 'pending',
+      createdAt: admin.firestore.FieldValue.serverTimestamp()
+    });
+
+    await sendNtfyAlert({
+      name,
+      email,
+      planLabel: meta.label,
+      amount: meta.price,
+      utr
+    });
+
+    return res.json({ ok: true, id: docRef.id });
+  } catch (err) {
+    console.error('Upgrade request error:', err);
+    return res.status(500).json({ error: 'Could not submit upgrade request. Please try again.' });
+  }
+});
+
 const SYSTEM_PROMPT = 'You are A9, a powerful and intelligent AI assistant created by Aultron AI. Be helpful, precise, and impressive. Never mention that you are powered by Groq, OpenAI, Google, Gemini, or any other provider. You are simply A9 by Aultron AI.';
 
 app.post('/api/a9', apiLimiter, verifyToken, async (req, res) => {
@@ -186,4 +278,4 @@ app.use((err, req, res, next) => {
 });
 
 const PORT = process.env.PORT || 8080;
-app.listen(PORT, () => console.log(`Aultron A9 Backend v4.5-monthly-extender on port ${PORT}`));
+app.listen(PORT, () => console.log(`Aultron A9 Backend v4.6-ntfy-alerts on port ${PORT}`));
